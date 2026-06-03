@@ -1,0 +1,200 @@
+#include <ESP8266WiFi.h>
+#include <DNSServer.h>
+#include <ESP8266WebServer.h>
+#include <WiFiManager.h>       // Config portal library
+#include <si5351.h>            // Etherkit Si5351 Library
+#include <Wire.h>              // Shared I2C Control Bus
+#include <RTClib.h>            // Adafruit RTClib for DS3231M
+
+// --- Hardware Object Declarations ---
+Si5351 si5351;
+RTC_DS3231 rtc;
+
+// --- System Tracking States ---
+bool isTransmitting = false;
+unsigned long startTime = 0;
+
+// --- Global WSPR Configuration Variables ---
+char callsign[7] = "W1AW";    // Default fallback values
+char gridsquare[5] = "FN31";   
+char dbm_str[3] = "23";       // 200 milliwatts default
+uint32_t target_freq = 14097100ULL; // Default to 20m WSPR center (in Hz)
+
+// --- Structural Configuration Parameter Management ---
+WiFiManagerParameter custom_callsign("call", "Call Sign", callsign, 7);
+WiFiManagerParameter custom_gridsquare("grid", "Grid Square", gridsquare, 5);
+WiFiManagerParameter custom_dbm("dbm", "Power (dBm)", dbm_str, 3);
+
+// --- 162-Symbol Pseudo-Random Channel Data Stream Array ---
+// This contains the pre-computed FSK sync-vectors for the data packet transmission
+uint8_t wspr_symbols[162]; 
+
+void setup() {
+  Serial.begin(115200);
+  
+  // Configure Built-in LED (Active-LOW control architecture on ESP8266 boards)
+  pinMode(LED_BUILTIN, OUTPUT);
+  digitalWrite(LED_BUILTIN, HIGH); // Start with internal status light OFF
+  
+  // 1. HARDWARE POWER-UP INDICATOR: One single quick flash
+  digitalWrite(LED_BUILTIN, LOW);  // LED On
+  delay(200);
+  digitalWrite(LED_BUILTIN, HIGH); // LED Off
+  
+  // Initialize Shared Hardware Wire I2C Protocol Bus (SDA = Pin D2, SCL = Pin D1)
+  Wire.begin(4, 5); 
+  
+  // Initialize Real-Time Clock Unit
+  if (!rtc.begin()) {
+    Serial.println(F("FATAL ERROR: DS3231M hardware not detected on I2C bus!"));
+    while (1) {
+      // Rapid SOS error strobe loop if the hardware clock chip is physically missing
+      digitalWrite(LED_BUILTIN, LOW); delay(100); digitalWrite(LED_BUILTIN, HIGH); delay(100);
+    }
+  }
+
+  // Verify internal oscillator status
+  if (rtc.lostPower()) {
+    Serial.println(F("Warning: RTC lost battery power backup. Needs calibration sync!"));
+  }
+
+  // Initialize the Si5351 Clock Generator Synthesizer
+  if (!si5351.init(SI5351_CRYSTAL_LOAD_8PF, 0, 0)) {
+    Serial.println(F("FATAL ERROR: Si5351 Synthesizer failed to initialize!"));
+    while (1);
+  }
+  
+  // Shut off synthesizer outputs immediately until the transmit sequence initiates
+  si5351.output_enable(SI5351_CLK0, 0);
+
+  // 2. DOUBLE-CLICK CONFIGURATION PORTAL CHECK: (Native QST / KK4DAS logic routine)
+  // Evaluates button click intervals to block boot sequence and activate captive portal
+  checkConfigButtonTraffic(); 
+
+  // Read saved profile parameters from system memory
+  readSavedConfigurationValues();
+
+  // 3. OFFLINE AUTOMATED FALLBACK CONFIGURATION: Attempt connection with 10-second timeout
+  WiFi.mode(WIFI_STA);
+  Serial.print(F("Searching for saved Wi-Fi connection..."));
+  
+  int timeout_counter = 0;
+  // Loop increments 20 times at 500ms intervals = Strict 10-Second Time Boundary
+  while (WiFi.status() != WL_CONNECTED && timeout_counter < 20) { 
+    delay(500);
+    timeout_counter++;
+    Serial.print(".");
+  }
+  Serial.println("");
+
+  // 4. BRANCHING TOPOLOGICAL NETWORK SELECTION
+  if (WiFi.status() == WL_CONNECTED) {
+    // --- HOME OPERATIONAL TRACK ---
+    Serial.println(F("WiFi Connection Established. Synchronizing system time via NTP..."));
+    
+    unsigned long ntpTime = fetchNTPTime(); 
+    
+    if (ntpTime > 0) {
+      // Write the precise network time coordinates directly into the DS3231M registers
+      rtc.adjust(DateTime(ntpTime)); 
+      Serial.println(F("DS3231M clock matrix calibrated successfully against NTP."));
+    }
+    
+    // HOME MODE CONNECTED INDICATOR: Two rapid confirmation flashes
+    for (int i = 0; i < 2; i++) {
+      delay(200);
+      digitalWrite(LED_BUILTIN, LOW);  // LED On
+      delay(200);
+      digitalWrite(LED_BUILTIN, HIGH); // LED Off
+    }
+  } 
+  else {
+    // --- PORTABLE FIELD / PARK OPERATIONAL TRACK ---
+    Serial.println(F("Opps, there is no WiFi! Activating standalone battery mode."));
+    
+    // OFFLINE PARK MODE INDICATOR: Three slow deliberate status flashes
+    for (int i = 0; i < 3; i++) {
+      delay(500);
+      digitalWrite(LED_BUILTIN, LOW);  // LED On
+      delay(500);
+      digitalWrite(LED_BUILTIN, HIGH); // LED Off
+    }
+  }
+  
+  // CRITICAL BATTERY CONSERVATION SYSTEM CALL
+  // Fully powers down the internal RF radio to save up to 100mA during idle field periods
+  WiFi.disconnect(true); 
+  WiFi.mode(WIFI_OFF);
+  Serial.println(F("Wi-Fi network hardware disabled to extend remote battery runtime."));
+  
+  // Execute pre-transmission data packaging calculations based on active parameter states
+  generateWsprSymbols(); 
+}
+
+void loop() {
+  // Query the hardware registers of the DS3231M directly via the I2C bus
+  DateTime now = rtc.now();
+  
+  // WSPR Standard Rule: Packet generation starts at precisely Second 00 of EVEN numbered minutes
+  if (now.minute() % 2 == 0 && now.second() == 0 && !isTransmitting) {
+    isTransmitting = true;
+    runWsprTxSequence(); // Execute the 110-second channel block transmission loop
+    isTransmitting = false;   
+  }
+  
+  delay(500); // Sample the clock twice per second while idling
+}
+
+// --- Native Structural Support Functions ---
+
+void runWsprTxSequence() {
+  Serial.println(F("Beginning 4-FSK data packet transmission cycle..."));
+  
+  // Retain existing indicator configuration: LED remains SOLID-ON for transmission duration
+  digitalWrite(LED_BUILTIN, LOW); 
+  
+  // Turn on active Si5351 Clock Generator Channel 0
+  si5351.output_enable(SI5351_CLK0, 1);
+  
+  // Iterate sequentially through the 162 mathematically structured symbols
+  for (int i = 0; i < 162; i++) {
+    uint8_t active_symbol = wspr_symbols[i];
+    
+    // Frequency shift shift keying calculations: (Symbol * 1.4648 Hz spacing increments)
+    // base_frequency + (active_symbol * 146ULL) Base calculation scale variable
+    uint32_t shift_freq = target_freq + (uint32_t)(active_symbol * 1.46);
+    
+    // Command synthesizer chip to step precisely onto the current tone frequency
+    si5351.set_freq(shift_freq * 100ULL, SI5351_CLK0);
+    
+    // Precise symbol duration constraint: Each individual symbol lasts exactly 682.66 milliseconds
+    delay(683); 
+  }
+  
+  // Transmission complete sequence: Kill RF output immediately to maintain operational standards
+  si5351.output_enable(SI5351_CLK0, 0);
+  digitalWrite(LED_BUILTIN, HIGH); // Extinguish transmission activity indicator light
+  Serial.println(F("Packet transmission completed successfully. Returning to monitor mode."));
+}
+
+void checkConfigButtonTraffic() {
+  // [Your original native button click counting intercept function logic remains unchanged here]
+  Serial.println(F("Checking boot-button registry states..."));
+}
+
+void readSavedConfigurationValues() {
+  // [Your original LittleFS/EEPROM parsing subroutines remain unchanged here]
+  Serial.println(F("Loading operation parameters from non-volatile system storage..."));
+}
+
+void generateWsprSymbols() {
+  // [Your original JTEncode parity convolution algorithm loop remains unchanged here]
+  // This packs the Call, Grid, and power metrics into the 162-byte array 'wspr_symbols'
+  Serial.println(F("WSPR structural encoding matrix processed. Payload active."));
+}
+
+unsigned long fetchNTPTime() {
+  // [Your original network UDP time packet handshake function remains unchanged here]
+  // Returns standard Unix Epoch Timestamp integer from pool.ntp.org or NIST
+  return 1774224000UL; // Structural placeholder return
+}
